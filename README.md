@@ -44,10 +44,11 @@ Be aware of what has and has not been tried:
 
 | Area | Status |
 |---|---|
-| **Linux** with a **Chromecast Ultra** | Used in daily practice by the author: local files, online streams, remux of 4K HEVC, and conversion to H.264. |
+| **Linux** with a **Chromecast Ultra** | Used in daily practice by the author: local files, online streams, remux of 4K HEVC, conversion to H.264 (including HDR/Dolby Vision sources), and embedded subtitles from online streams. |
+| **Linux** with a **Chromecast with Google TV** | Tested by the author: playback, and moving playback between this device and a Chromecast Ultra. |
 | Logic without a real Chromecast | Checked with SubCast's built-in test mode (a fake Chromecast). This tests which playback route SubCast chooses and which ffmpeg command it builds. It does **not** test picture quality. |
 | **Windows 10/11** | **Untested.** The installer and Windows code paths exist but have not been tried yet. Feedback is welcome, but see the note above about maintenance. |
-| Other Chromecast models, Google TV and Android TV devices | **Untested.** SubCast decides what a device can play from its model name and falls back to H.264 if a device refuses the original picture, so they should work, but this has not been verified. |
+| Other Chromecast models, TVs with Google TV and Android TV devices | **Untested.** SubCast decides what a device can play from its model name and falls back to H.264 if a device refuses the original picture, so they should work, but this has not been verified. |
 | macOS | Not supported. |
 
 ## What gets installed
