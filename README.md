@@ -61,7 +61,7 @@ The installers only install what SubCast needs, and only for your user where pos
 | **python3-venv** and **python3-tk** (Linux) | System package manager | To make SubCast's private Python environment, and an optional native file picker. Only installed if missing. |
 | **pychromecast** and its dependencies (`zeroconf`, `protobuf`, `casttube`, `ifaddr`) | `.venv` inside the SubCast folder | Talks to the Chromecast. Kept separate from the rest of your system. |
 | **Shortcuts** | Linux: app menu entry and a `subcast` command in `~/.local/bin`.<br>Windows: desktop, Start menu, *Send to*, and a right-click entry for video files. | To start SubCast and open videos with it. |
-| **Firewall rules** (asked first) | Linux with ufw: TCP 8642–8651 and UDP 5353. Linux with firewalld: the installer only shows the command.<br>Windows: an inbound rule for the same ports (asks for admin rights once). | The Chromecast must be able to fetch the video from your computer, and SubCast finds Chromecasts via mDNS. |
+| **Firewall rules** (asked first) | Linux with ufw: TCP 8642–8651 and UDP 5353. Linux with firewalld: the installer only shows the command.<br>Windows: an inbound rule for the same ports, for **private networks only** (asks for admin rights once). | The Chromecast must be able to fetch the video from your computer, and SubCast finds Chromecasts via mDNS. |
 
 SubCast stores its settings and log in `~/.config/subcast/` (Linux) or `%APPDATA%\SubCast\` (Windows), and temporary files in `~/.cache/subcast/` or `%LOCALAPPDATA%\SubCast\cache`.
 
@@ -82,6 +82,7 @@ If needed, this installs `ffmpeg`, `python3-venv` and `python3-tk` with apt, dnf
 **Windows 10/11 (untested)**
 1. Double-click **`install.bat`**. If needed, Python and ffmpeg are installed automatically via `winget`.
 2. Windows asks once for admin rights for a **firewall rule**. Click *Yes*, otherwise the Chromecast cannot fetch the video.
+3. Make sure your home network is set to **Private** (Settings → Network & internet → your Wi-Fi or Ethernet → Network profile type). The firewall rule only applies to private networks, so SubCast does not work on networks marked Public, such as a café's Wi-Fi.
 
 ## Using it
 
@@ -116,6 +117,8 @@ For fine-tuning there are buttons for −2 s, −0.5 s, −0.1 s, +0.1 s, +0.5 s
 
 ### Phone remote 📱
 At the bottom of the window there is a QR code and a link to control SubCast from a phone on the same Wi-Fi. The QR code is made by SubCast itself; no online service is used.
+
+⚠️ **Use the phone remote only on a network you trust**, such as your home Wi-Fi. The link contains SubCast's secret key and works over plain HTTP, so anyone who can see your network traffic or gets hold of the link can control SubCast and browse your video folders. Don't share the link or a screenshot of the QR code. To make a new key, quit SubCast, remove the `token` line from `config.json` and start it again.
 
 ### Online streams and Stremio (optional)
 SubCast can play any direct HTTP(S) video link. Stremio users can copy a stream link (right-click the stream → *Copy stream link*; the name differs per version), paste it into SubCast and click *Open*. If the stream comes from Stremio's own streaming server, Stremio must stay open.
@@ -155,7 +158,7 @@ Subtitle on/off, another subtitle track, delay, size and background apply immedi
 
 ## Problems?
 - **No Chromecast found**: is your computer on the same network? Click *＋ IP* and enter the Chromecast's IP address (Google Home app → device → ⚙ → Device information).
-- **The Chromecast does not fetch the video**: a firewall is blocking it. Run the installer again and allow the firewall rule. On Windows, also set your network to **Private**.
+- **The Chromecast does not fetch the video**: a firewall is blocking it. Run the installer again and allow the firewall rule. On Windows, your network must be set to **Private**.
 - **Black screen**: turn on *Compatibility mode* in Settings (always converts to H.264).
 - **A debrid service refuses a stream** ("limit", "refused"): wait a while. If one stream stays blocked, remove it from your debrid dashboard and add it again.
 - **Embedded subtitles of an online stream do not appear**: look in the log for lines with `HLS`. They show what the Chromecast fetched and, if it refused, its error code. Use online subtitles instead.
@@ -169,7 +172,9 @@ SubCast runs on your own computer. It contacts these online services only when y
 - **Stremio** (`api.strem.io`), only if you link your account.
 - The stream links you open yourself.
 
-SubCast also looks up which network address your computer uses by opening a UDP socket toward `8.8.8.8`; no data is sent. The phone remote needs a secret key, and the video links for the Chromecast contain a random token.
+SubCast also looks up which network address your computer uses by opening a UDP socket toward `8.8.8.8`; no data is sent.
+
+**Security.** SubCast listens on your local network (ports 8642–8651) so the Chromecast and your phone can reach it. Every control request needs a secret key, the built-in file browser stays inside your home folder and extra drives, and traffic is plain HTTP, as the Chromecast requires. Only use SubCast on networks you trust. Details and how to report a problem: [SECURITY.md](SECURITY.md).
 
 ## Technical notes
 - One Python file, `subcast.py`. The only Python package is `pychromecast`. ffmpeg and ffprobe are found on your `PATH`, or in an `ffmpeg/` folder next to `subcast.py`.

@@ -37,7 +37,7 @@ XDG_CONFIG_HOME=/tmp/sc-cfg XDG_CACHE_HOME=/tmp/sc-cache SUBCAST_FAKE=1 .venv/bi
 
 - `SUBCAST_FAKE=1` adds a fake device "Living room (test)" that accepts loads and reports playback progress. It does not decode video.
 - `SUBCAST_FAKE_HLSFAIL=1` makes the fake device refuse HLS, to test the H.264 fallback.
-- The API needs the `X-Key` header: the `token` value from `config.json`.
+- Every API call needs the `X-Key` header (or `?k=`): the `token` value from `config.json`, also from localhost. Requests whose `Host` is a domain name are refused (DNS-rebinding guard), and only `/m/...` media URLs send CORS headers. See `SECURITY.md`.
 - Example: `curl -H "X-Key: $K" http://127.0.0.1:8642/api/state`.
 - Make small test videos with ffmpeg (`-f lavfi -i testsrc`) and mux in `.srt` tracks with a `language=` tag.
 - `python3 -m py_compile subcast.py` catches syntax errors in the Python part. The JS in the UI string is not checked by this, so open the UI in a browser after UI changes.
@@ -46,6 +46,7 @@ Real playback quality, real Chromecast models and Windows can only be tested on 
 
 ## House rules
 - **Device-agnostic and general.** No hardcoded device names, IPs, models, languages, locales, paths or services that reflect one user's setup. Defaults must make sense for anyone. Personal preferences belong in `config.json`, not in code.
+- **Keep the local server locked down.** Don't add unauthenticated API routes, don't widen CORS beyond the media URLs, and keep `/api/browse` inside `browse_roots()`. Update `SECURITY.md` when this changes.
 - **No secrets.** Never log or commit API keys, debrid tokens or session keys. Stream links can contain debrid keys: keep `_Redact` working.
 - **Be gentle with remote servers.** Online streams (debrid CDNs) must be read sequentially. No bursts of range requests and no retry loops on refusals: they get user accounts blocked.
 - **Single file, minimal dependencies.** Prefer the Python standard library. A new dependency needs a GPL-compatible license and an entry in `THIRD-PARTY-NOTICES.md`.

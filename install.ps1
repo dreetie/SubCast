@@ -20,8 +20,8 @@ function Set-Firewall([bool]$add) {
   $cmds = 'netsh advfirewall firewall delete rule name="SubCast (Chromecast)" >nul 2>&1 & ' +
           'netsh advfirewall firewall delete rule name="SubCast (discovery)" >nul 2>&1'
   if ($add) {
-    $cmds += ' & netsh advfirewall firewall add rule name="SubCast (Chromecast)" dir=in action=allow protocol=TCP localport=8642-8651 profile=any' +
-             ' & netsh advfirewall firewall add rule name="SubCast (discovery)" dir=in action=allow protocol=UDP localport=5353 profile=any'
+    $cmds += ' & netsh advfirewall firewall add rule name="SubCast (Chromecast)" dir=in action=allow protocol=TCP localport=8642-8651 profile=private' +
+             ' & netsh advfirewall firewall add rule name="SubCast (discovery)" dir=in action=allow protocol=UDP localport=5353 profile=private'
   }
   try {
     $p = Start-Process cmd.exe -ArgumentList "/c $cmds" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
