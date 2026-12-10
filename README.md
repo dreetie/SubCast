@@ -98,7 +98,9 @@ SubCast opens as a small app window (a local web page). Then:
 
 While watching you have pause, ±10 s / ±30 s, a seek bar, volume, subtitles on/off, bigger/smaller, a black background behind the text, delay buttons and **🎯 Sync to a line**.
 
-The start screen lists your last 3 videos and streams, and offers to continue where you stopped. SubCast quits by itself after 30 minutes without use, or with the *⏻ Quit SubCast* button.
+The start screen lists your last 3 videos and streams, and offers to continue where you stopped. SubCast quits by itself after 30 minutes without use, or with the *⏻ Quit* button at the top.
+
+To move playback to another Chromecast, just pick it in the Chromecast list while a video plays. SubCast stops the first one and continues on the new one at the same spot, with the same audio and subtitle settings.
 
 ### Preferred subtitle languages
 Under **Settings → Preferred subtitle languages**, enter your languages in order of preference, for example `en, fr` or `English, French`, and click *Save*. SubCast then picks the first matching subtitle track by itself, and online results in those languages are listed first.

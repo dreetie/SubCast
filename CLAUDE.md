@@ -44,7 +44,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 XDG_CONFIG_HOME=/tmp/sc-cfg XDG_CACHE_HOME=/tmp/sc-cache SUBCAST_FAKE=1 .venv/bin/python subcast.py --no-browser
 ```
 
-- `SUBCAST_FAKE=1` adds a fake device "Living room (test)" that accepts loads and reports playback progress. It does not decode video.
+- `SUBCAST_FAKE=1` adds two fake devices ("Living room (test)" and "Bedroom (test)") that accept loads and reports playback progress. It does not decode video.
 - `SUBCAST_FAKE_HLSFAIL=1` makes the fake device refuse HLS, to test the H.264 fallback.
 - Every API call needs the `X-Key` header (or `?k=`): the `token` value from `config.json`, also from localhost. Requests whose `Host` is a domain name are refused (DNS-rebinding guard), and only `/m/...` media URLs send CORS headers.
 - Example: `curl -H "X-Key: $K" http://127.0.0.1:8642/api/state`.

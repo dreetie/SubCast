@@ -2195,12 +2195,13 @@ class Devices:
 
     def list(self) -> list:
         if FAKE:
-            return [{"id": "fake1", "name": "Living room (test)", "model": "Chromecast Ultra", "host": "127.0.0.1"}]
+            return [{"id": "fake1", "name": "Living room (test)", "model": "Chromecast Ultra", "host": "127.0.0.1"},
+                    {"id": "fake2", "name": "Bedroom (test)", "model": "Chromecast", "host": "127.0.0.1"}]
         out = []
         if self.browser:
             for uuid, ci in list(self.browser.devices.items()):
                 if ci.cast_type and ci.cast_type not in ("cast",):
-                    continue  # groepen / speakers overslaan
+                    continue  # skip speaker groups and audio-only devices
                 out.append({"id": str(uuid), "name": ci.friendly_name or ci.host,
                             "model": ci.model_name or "", "host": ci.host})
         out.sort(key=lambda d: d["name"].lower())
@@ -2221,7 +2222,7 @@ class Devices:
         if dev_id in self.casts:
             return self.casts[dev_id]
         if FAKE:
-            c = FakeCast("Living room (test)")
+            c = FakeCast(next((d["name"] for d in self.list() if d["id"] == dev_id), "Test device"))
         else:
             info = next((ci for u, ci in self.browser.devices.items() if str(u) == dev_id), None) if self.browser else None
             if info is None:
@@ -2590,7 +2591,29 @@ class State:
             self.busy_sub = None
         return True
 
-    def play(self, dev_id: str, audio, sub_id, start: float = 0.0):
+    def switch_device(self, dev_id: str) -> bool:
+        """Move what is playing to another Chromecast, at the same spot and with the same settings."""
+        s = self.session
+        if not dev_id:
+            raise RuntimeError("Choose a Chromecast first.")
+        if not s or s["device"] == dev_id:
+            self.cfg["device"] = dev_id
+            return False
+        pos = self.position()
+        sub = s.get("pending_sub") or s["sub"]
+        keep = {"sub_offset": s["sub_offset"], "sub_on": s["sub_on"], "sub_ratio": s.get("sub_ratio", 1.0),
+                "sync_points": s.get("sync_points", [])}
+        self._sync_out(s)
+        try:
+            self.cast().media_controller.stop()
+        except Exception as e:
+            log.warning("stopping the previous Chromecast: %s", e)
+        self.kill_proc()
+        log.info("moving playback to another Chromecast at %s", fmt_ts(pos))
+        self.play(dev_id, s["audio"], sub["id"] if sub else None, pos, keep=keep)
+        return True
+
+    def play(self, dev_id: str, audio, sub_id, start: float = 0.0, keep: dict | None = None):
         m = self.media
         if not m:
             raise RuntimeError("Choose a video first.")
@@ -2622,7 +2645,8 @@ class State:
                             "plan": plan, "pending_sub": pending, "pending_error": None,
                             "mode": plan["mode"], "start": 0.0, "sub_offset": 0.0, "sub_on": sub is not None,
                             "ip": ip, "gen": 0, "loaded_at": 0.0, "hits_at_load": 0, "hits": 0,
-                            "slots": {}, "fetched": set(), "active": None, "src": m.src, "dev_caps": dc}
+                            "slots": {}, "fetched": set(), "active": None, "src": m.src, "dev_caps": dc,
+                            **(keep or {})}
         self._load(start)
         if pending:
             threading.Thread(target=self._finish_pending, args=(self.session, m, pending), daemon=True).start()
@@ -3655,6 +3679,8 @@ def api_post(path: str, b: dict):
     if path == "/api/stremio_logout":
         ST.stremio.logout()
         return None
+    if path == "/api/switch_device":
+        return {"moved": ST.switch_device(b.get("device", ""))}
     if path == "/api/play":
         ST.play(b.get("device"), b.get("audio"), b.get("sub") or None, float(b.get("start") or 0))
         return None
@@ -3997,7 +4023,7 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 footer{color:var(--mut);font-size:12px;text-align:center;margin:8px 0 20px}
 footer a{color:var(--mut)}
 </style></head><body><main>
-<h1>📺 SubCast <small id="ver"></small></h1>
+<div class="row" style="align-items:center"><h1 class="grow">📺 SubCast <small id="ver"></small></h1><button id="quit" title="Quit SubCast" style="padding:6px 12px;font-size:13px">⏻ Quit</button></div>
 
 <div class="card" id="cDev">
  <h2 class="head">Chromecast</h2>
@@ -4048,7 +4074,7 @@ footer a{color:var(--mut)}
 </div>
 
 <div class="card hidden" id="media">
- <div class="row head"><h2 class="grow" style="margin:0" id="mediaHead">Ready to cast</h2><button id="other" style="padding:4px 10px;font-size:13px">Other video</button></div>
+ <div class="row head"><h2 class="grow" style="margin:0" id="mediaHead">Ready to cast</h2><button id="other" class="primary" style="padding:6px 12px;font-size:13px">📂 Other video</button></div>
  <div id="title" style="font-weight:600;font-size:16px;margin-top:8px;word-break:break-word"></div>
  <div id="badges"></div>
  <div id="plan" class="plan"></div>
@@ -4090,7 +4116,6 @@ footer a{color:var(--mut)}
  </div>
  <div class="muted" style="margin-top:10px">📱 Control SubCast from your phone too (same Wi-Fi): scan the code or open <a id="remote" style="color:var(--acc);word-break:break-all" target="_blank"></a></div>
  <img id="qr" class="hidden" alt="QR code of the phone link">
- <div style="margin-top:12px"><button id="quit">⏻ Quit SubCast</button></div>
 </div>
 <footer>SubCast · local videos and streams with subtitles on your Chromecast</footer>
 </main>
@@ -4245,7 +4270,16 @@ async function liveApply(){
  try{toast('<span class="spin"></span> Applying…',0);await api('/api/live',{audio:num($('audio').value),sub:$('sub').value});toast('✅ Applied',1500);setTimeout(refresh,300)}
  catch(e){toast('❌ '+esc(e.message),6000)}
 }
-$('dev').onchange=loadInfo;
+$('dev').onchange=async()=>{
+ const p=S.playing;
+ if(p&&p.state&&p.state!=='IDLE'){
+  toast('<span class="spin"></span> Moving playback to '+esc($('dev').selectedOptions[0]?.textContent||'the other Chromecast')+'…',0);
+  try{await api('/api/switch_device',{device:$('dev').value});toast('✅ Playing on the other Chromecast',2500)}
+  catch(e){toast('❌ '+esc(e.message),6000)}
+  await refresh();
+ }
+ loadInfo();
+};
 $('audio').onchange=()=>{if(isLive())liveApply();else loadInfo()};
 $('sub').onchange=()=>{updSlow();if(isLive())liveApply();else loadInfo()};
 function updSlow(){const x=M&&M.subs.find(s=>s.id===$('sub').value);$('slowNote').classList.toggle('hidden',!(x&&x.slow));$('blockNote').classList.toggle('hidden',!(x&&x.live))}

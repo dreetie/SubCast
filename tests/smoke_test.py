@@ -6,7 +6,8 @@ Usage (from the repo folder, with pychromecast installed, e.g. in .venv):
 
 Needs ffmpeg/ffprobe. Quit any running SubCast first: the test uses port 8642.
 Checks: API key on every call, Host-header check, CORS only on media URLs (incl. HLS
-preflight), QR image, opening a file, casting to the fake device, and a clean log file.
+preflight), QR image, opening a file, casting to the fake device, moving playback to a second
+fake device, and a clean log file.
 """
 import json
 import os
@@ -122,6 +123,12 @@ def main():
                   hdr.get("Access-Control-Allow-Origin") == "*", str(code))
             bad = re.sub(r"/m/[^/]+/", "/m/wrongtoken/", path)
             check("Media URL with wrong session token is refused", req(bad, headers={"Host": lan_host})[0] == 404)
+        code, _, b = req("/api/switch_device", key, "POST", {"device": "fake2"})
+        time.sleep(5)
+        st = json.loads(req("/api/state", key)[2])
+        check("Switching Chromecast moves playback", code == 200 and st.get("device") == "fake2" and
+              (st.get("playing") or {}).get("state") == "PLAYING", b.decode(errors="replace"))
+        log = (tmp / "cfg" / "subcast" / "subcast.log").read_bytes()
         check("Log file has no NUL bytes", b"\x00" not in log)
     finally:
         try:
