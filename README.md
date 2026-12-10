@@ -98,7 +98,9 @@ SubCast opens as a small app window (a local web page). Then:
 
 While watching you have pause, ±10 s / ±30 s, a seek bar, volume, subtitles on/off, bigger/smaller, a black background behind the text, delay buttons and **🎯 Sync to a line**.
 
-The start screen lists your last 3 videos and streams, and offers to continue where you stopped. SubCast quits by itself after 30 minutes without use, or with the *⏻ Quit SubCast* button.
+The start screen lists your last 3 videos and streams, and offers to continue where you stopped. SubCast quits by itself after 30 minutes without use, or with the *⏻ Quit* button at the top.
+
+To move playback to another Chromecast, just pick it in the Chromecast list while a video plays. SubCast stops the first one and continues on the new one at the same spot, with the same audio and subtitle settings.
 
 ### Preferred subtitle languages
 Under **Settings → Preferred subtitle languages**, enter your languages in order of preference, for example `en, fr` or `English, French`, and click *Save*. SubCast then picks the first matching subtitle track by itself, and online results in those languages are listed first.
@@ -116,7 +118,7 @@ SubCast shifts all subtitles so that line appears now. If the subtitles slowly d
 For fine-tuning there are buttons for −2 s, −0.5 s, −0.1 s, +0.1 s, +0.5 s and +2 s. *+* shows the subtitles later, *−* earlier.
 
 ### Phone remote 📱
-At the bottom of the window there is a QR code and a link to control SubCast from a phone on the same Wi-Fi. The QR code is made by SubCast itself; no online service is used.
+Under **Settings** (click the heading to unfold it) there is a QR code and a link to control SubCast from a phone on the same Wi-Fi. The QR code is made by SubCast itself; no online service is used.
 
 ⚠️ **Use the phone remote only on a network you trust**, such as your home Wi-Fi. The link contains SubCast's secret key and works over plain HTTP, so anyone who can see your network traffic or gets hold of the link can control SubCast and browse your video folders. Don't share the link or a screenshot of the QR code. To make a new key, quit SubCast, remove the `token` line from `config.json` and start it again.
 

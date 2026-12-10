@@ -14,6 +14,7 @@ The project is provided as is and is not actively maintained upstream. Forks are
 | `install.sh` | Linux installer/uninstaller (`--uninstall`). Bash. Creates `.venv`, a `.desktop` entry, `~/.local/bin/subcast`, optional ufw rules. |
 | `install.ps1`, `install.bat`, `uninstall.bat` | Windows installer (PowerShell, CRLF line endings). Untested. |
 | `requirements.txt` | Python dependencies (only `PyChromecast`). |
+| `tests/smoke_test.py` | Automated smoke test of the local server with the fake Chromecast (see below). |
 | `make-release.sh` | Builds `dist/SubCast-<version>.zip` from the committed tree with `git archive`. |
 | `subcast.png`, `subcast.ico` | Icons. |
 
@@ -28,14 +29,22 @@ Key pieces:
 - `_Redact`: masks keys and tokens in the log. Every log line about URLs must go through it.
 
 ## Running and testing
-There is no automated test suite. Test by hand with the built-in fake Chromecast:
+Run the smoke test after every change (quit any running SubCast first; it uses port 8642):
+
+```sh
+.venv/bin/python tests/smoke_test.py
+```
+
+It starts SubCast with the fake Chromecast and checks the API key, the Host check, CORS (none on the API, present on media URLs and their preflight), the QR image, passing a file to a running instance, casting, and that the log file stays clean. It does not cover real Chromecasts, HLS from online streams, or Windows.
+
+For anything else, test by hand with the built-in fake Chromecast:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 XDG_CONFIG_HOME=/tmp/sc-cfg XDG_CACHE_HOME=/tmp/sc-cache SUBCAST_FAKE=1 .venv/bin/python subcast.py --no-browser
 ```
 
-- `SUBCAST_FAKE=1` adds a fake device "Living room (test)" that accepts loads and reports playback progress. It does not decode video.
+- `SUBCAST_FAKE=1` adds two fake devices ("Living room (test)" and "Bedroom (test)") that accept loads and reports playback progress. It does not decode video.
 - `SUBCAST_FAKE_HLSFAIL=1` makes the fake device refuse HLS, to test the H.264 fallback.
 - Every API call needs the `X-Key` header (or `?k=`): the `token` value from `config.json`, also from localhost. Requests whose `Host` is a domain name are refused (DNS-rebinding guard), and only `/m/...` media URLs send CORS headers.
 - Example: `curl -H "X-Key: $K" http://127.0.0.1:8642/api/state`.
@@ -56,8 +65,8 @@ Real playback quality, real Chromecast models and Windows can only be tested on 
 SubCast's server listens on the local network (the Chromecast and the phone remote must reach it) over plain HTTP. Keep it locked down:
 - **Token on every API call**, also from localhost (`Handler.authorized()`). `/api/ping` is the only open route and reveals nothing but the version. Never add another unauthenticated route.
 - **Validate the Host header** (`Handler.host_ok()`): only IP addresses and `localhost`. This blocks DNS rebinding from web pages.
-- **No wildcard CORS on the API.** Only the `/m/<session-token>/...` media URLs for the Chromecast receiver get CORS headers. Keep `Referrer-Policy: no-referrer`.
-- **Keep the key out of URLs where possible.** The UI moves `?k=` into `sessionStorage` and removes it from the address bar. Media URLs use the separate per-session token, because a Chromecast can't send headers.
+- **No wildcard CORS on the API.** The one exception: the `/m/<session-token>/...` media URLs (stream, HLS playlists and segments, WebVTT) must send `Access-Control-Allow-Origin: *` and answer preflights, because the Chromecast's web receiver fetches them cross-origin. They are protected by the per-session token instead. Keep `Referrer-Policy: no-referrer`.
+- **Keep the key out of URLs where possible.** The UI moves `?k=` into `sessionStorage` and removes it from the address bar. Elements that can't send headers (like `<img src>`) add `?k=` themselves. Media URLs use the separate per-session token, because a Chromecast can't send headers.
 - **Restrict file access.** `/api/browse` stays inside `browse_roots()` (home folder and extra drives). Opening accepts only `http(s)://` links or existing local files, so ffmpeg pseudo-protocols (`concat:`, `file:`, …) can't be injected.
 - **Redact secrets in logs.** Every log line that can contain a URL goes through `_Redact`. Never log the token, debrid keys or Stremio session keys.
 - **Subprocesses as argument lists**, never `shell=True`. Quote variables in shell scripts and use bash arrays for command lines.
@@ -65,6 +74,6 @@ SubCast's server listens on the local network (the Chromecast and the phone remo
 - **Protect stored secrets.** `config.json` holds the token and the Stremio session key, so keep it `0600` on Linux and never store passwords.
 - **Before a release**, check:
   - no secrets, personal names, paths, device names or local IPs in tracked files, commits or the PR;
-  - a test in fake mode that no key gives 403, a domain-name Host gives 403, and the API has no CORS header;
+  - `tests/smoke_test.py` passes;
   - the README's "What was tested" is honest.
 - Bump `VERSION` in `subcast.py` for a release, then run `sh make-release.sh` and attach the zip to a GitHub release.

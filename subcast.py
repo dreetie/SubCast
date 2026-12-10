@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP = "SubCast"
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 BASE_PORT = 8642
 IS_WIN = os.name == "nt"
 APP_DIR = Path(__file__).resolve().parent
@@ -92,9 +92,17 @@ class _Redact(logging.Filter):
 
 
 log.addFilter(_Redact())
-_fh = logging.FileHandler(CFG_DIR / "subcast.log", mode="w", encoding="utf-8")
-_fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-log.addHandler(_fh)
+LOG_FILE = CFG_DIR / "subcast.log"
+
+
+def start_file_log():
+    """Only the running SubCast server writes the log file. Helper processes (a second start that
+    passes a video on, the native file picker) must not open it: truncating a file that another
+    process is still writing to fills it with NUL bytes."""
+    fh = logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(fh)
+
 if sys.stderr is not None:  # pythonw.exe has no console
     _sh = logging.StreamHandler()
     _sh.setFormatter(logging.Formatter("%(message)s"))
@@ -232,25 +240,44 @@ def _detect_caps():
                 enc = hw
                 break
         filters = run([FFMPEG, "-hide_banner", "-filters"], 20).stdout.decode("utf-8", "replace")
-        _caps_cache.update(encoder=enc, zscale=" zscale " in filters, tonemap=" tonemap " in filters)
+        # HDR/Dolby Vision metadata that must not end up in a tone-mapped SDR H.264 stream
+        sd_help = run([FFMPEG, "-hide_banner", "-h", "filter=sidedata"], 20).stdout.decode("utf-8", "replace")
+        hdr_sd = [t for t in ("MASTERING_DISPLAY_METADATA", "CONTENT_LIGHT_LEVEL", "DYNAMIC_HDR_PLUS",
+                              "DYNAMIC_HDR_VIVID", "DOVI_RPU_BUFFER", "DOVI_METADATA", "AMBIENT_VIEWING_ENVIRONMENT")
+                  if re.search(rf"\b{t}\b", sd_help)]
+        ver = run([FFMPEG, "-hide_banner", "-version"], 20).stdout.decode("utf-8", "replace").split("\n")[0]
+        _caps_cache.update(encoder=enc, zscale=" zscale " in filters, tonemap=" tonemap " in filters,
+                           hdr_sidedata=hdr_sd, version=ver.replace("ffmpeg version ", "").split(" ")[0])
     except Exception as e:
         log.warning("ffmpeg caps: %s", e)
-        _caps_cache.update(encoder="libx264", zscale=False, tonemap=False)
-    log.info("ffmpeg: encoder=%s zscale=%s", _caps_cache["encoder"], _caps_cache["zscale"])
+        _caps_cache.update(encoder="libx264", zscale=False, tonemap=False, hdr_sidedata=[], version="?")
+    log.info("ffmpeg %s: encoder=%s zscale=%s", _caps_cache.get("version", "?"), _caps_cache["encoder"],
+             _caps_cache["zscale"])
 
 
 def encoder_args(enc: str) -> list:
     common = ["-g", "48", "-keyint_min", "24", "-maxrate", "15M", "-bufsize", "30M"]
     if enc == "h264_nvenc":
-        return ["-c:v", enc, "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-profile:v", "high"] + common
+        return ["-c:v", enc, "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-profile:v", "high",
+                "-forced-idr", "1"] + common
     if enc == "h264_qsv":
-        return ["-c:v", enc, "-preset", "faster", "-global_quality", "23", "-profile:v", "high"] + common
+        # forced_idr: forced keyframes must be real IDR frames, otherwise the MP4/HLS muxer can't cut
+        # there and one fragment (= one HLS segment) can grow to tens of seconds and many megabytes.
+        return ["-c:v", enc, "-preset", "faster", "-global_quality", "23", "-profile:v", "high",
+                "-forced_idr", "1"] + common
     if enc == "h264_amf":
         return ["-c:v", enc, "-quality", "speed", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23", "-profile:v", "high"] + common
     if enc == "h264_videotoolbox":
         return ["-c:v", enc, "-q:v", "60", "-profile:v", "high"] + common
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-profile:v", "high",
             "-level", "4.1", "-tune", "film"] + common
+
+
+def fit_1080p(w: int, h: int) -> tuple:
+    """Size after scaling to fit inside 1920x1080, sides a multiple of 16 (same rule as the scale filter)."""
+    if w * 9 > h * 16:
+        return 1920, max(16, int(1920 * h / w / 16) * 16)
+    return max(16, int(1080 * w / h / 16) * 16), 1080
 
 
 def is_url(src: str) -> bool:
@@ -1594,18 +1621,26 @@ class Media:
                 cmd += ["-tag:v", "hvc1"]
         else:
             caps = ffmpeg_caps()
-            h = int(v.get("height") or 0)
+            w, h = int(v.get("width") or 0), int(v.get("height") or 0)
             src_label = f"[0:{v['index']}]"
             chain = []
             pre = ""
             if plan["burn"] and sub:
                 pre = f"{src_label}[0:{sub['index']}]overlay=eof_action=pass[ov];"
                 src_label = "[ov]"
-            if h > 1080:
-                chain.append("scale=-2:1080:flags=bicubic")
+            if h > 1080 or w > 1920:
+                # Fit inside 1920x1080 (also for wide formats such as 2.39:1 or IMAX 1.90:1):
+                # bigger than 1080p needs H.264 level 5, which Cast devices officially don't support.
+                # Sides are multiples of 16 (whole macroblocks, no cropping in the stream) and square pixels.
+                chain.append("scale=w='if(gt(a,16/9),1920,trunc(1080*a/16)*16)':"
+                             "h='if(gt(a,16/9),trunc(1920/a/16)*16,1080)':flags=bicubic,setsar=1")
             if plan["hdr"] and caps["zscale"] and caps["tonemap"]:
                 chain.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
                              "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
+            if plan["hdr"]:
+                # the picture is SDR now: drop HDR10/HDR10+/Dolby Vision metadata so the H.264 stream
+                # (and its MP4 init segment) doesn't claim to be HDR
+                chain += [f"sidedata=mode=delete:type={t}" for t in caps.get("hdr_sidedata", [])]
             chain.append("format=yuv420p")
             cmd += ["-filter_complex", pre + src_label + ",".join(chain) + "[v]", "-map", "[v]"]
             cmd += encoder_args(caps["encoder"])
@@ -1873,6 +1908,10 @@ class HlsProducer:
             self.cond.notify_all()
         if n == 0:
             log.info("HLS: first segment ready (%.1f s)", end - start)
+        if end - start > HLS_SEG * 3 and not getattr(self, "warned_long", False):
+            self.warned_long = True
+            log.warning("HLS: segment %d is %.1f s long (%.1f MB): the encoder made too few keyframes. "
+                        "Some Chromecasts fail on such big segments.", n, end - start, p.stat().st_size / 1e6)
 
     def _poll_subs(self, final=False):
         """Read new lines from the subtitle files ffmpeg is writing."""
@@ -1944,17 +1983,18 @@ class HlsProducer:
         codecs = [v.get("codec", "avc1.640028")] + [t["codec"] for t in self.tracks.values() if t["kind"] == "soun"]
         vs = self.m.video
         w, h = int(vs.get("width") or 1920), int(vs.get("height") or 1080)
-        if self.s["plan"]["mode"] == "transcode" and h > 1080:
-            w, h = round(w * 1080 / h / 2) * 2, 1080
+        if self.s["plan"]["mode"] == "transcode" and (h > 1080 or w > 1920):
+            w, h = fit_1080p(w, h)
         lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
         sub = self.s["sub"]
         if sub and sub.get("live"):
             lang = norm_lang(sub.get("lang")) or "en"
+            # No DEFAULT/AUTOSELECT: the Chromecast should start with video only. SubCast switches the
+            # subtitle track on (EDIT_TRACKS_INFO) once playback runs; loading text during the
+            # initial load made some streams fail with MEDIA_UNKNOWN.
             for name, k in self.s["hls_names"].items():
-                first = k == self.s["hls_first"]
                 lines.append(f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{name}",LANGUAGE="{lang}",'
-                             f'DEFAULT={"YES" if first else "NO"},AUTOSELECT={"YES" if first else "NO"},'
-                             f'URI="sub{k}.m3u8"')
+                             f'DEFAULT=NO,AUTOSELECT=NO,URI="sub{k}.m3u8"')
         bw = int(float(self.m.bitrate or 20e6) * 1.2)
         lines.append(f'#EXT-X-STREAM-INF:BANDWIDTH={bw},CODECS="{",".join(codecs)}",RESOLUTION={w}x{h}'
                      + (',SUBTITLES="subs"' if sub and sub.get("live") else ""))
@@ -2155,12 +2195,13 @@ class Devices:
 
     def list(self) -> list:
         if FAKE:
-            return [{"id": "fake1", "name": "Living room (test)", "model": "Chromecast Ultra", "host": "127.0.0.1"}]
+            return [{"id": "fake1", "name": "Living room (test)", "model": "Chromecast Ultra", "host": "127.0.0.1"},
+                    {"id": "fake2", "name": "Bedroom (test)", "model": "Chromecast", "host": "127.0.0.1"}]
         out = []
         if self.browser:
             for uuid, ci in list(self.browser.devices.items()):
                 if ci.cast_type and ci.cast_type not in ("cast",):
-                    continue  # groepen / speakers overslaan
+                    continue  # skip speaker groups and audio-only devices
                 out.append({"id": str(uuid), "name": ci.friendly_name or ci.host,
                             "model": ci.model_name or "", "host": ci.host})
         out.sort(key=lambda d: d["name"].lower())
@@ -2181,7 +2222,7 @@ class Devices:
         if dev_id in self.casts:
             return self.casts[dev_id]
         if FAKE:
-            c = FakeCast("Living room (test)")
+            c = FakeCast(next((d["name"] for d in self.list() if d["id"] == dev_id), "Test device"))
         else:
             info = next((ci for u, ci in self.browser.devices.items() if str(u) == dev_id), None) if self.browser else None
             if info is None:
@@ -2550,7 +2591,29 @@ class State:
             self.busy_sub = None
         return True
 
-    def play(self, dev_id: str, audio, sub_id, start: float = 0.0):
+    def switch_device(self, dev_id: str) -> bool:
+        """Move what is playing to another Chromecast, at the same spot and with the same settings."""
+        s = self.session
+        if not dev_id:
+            raise RuntimeError("Choose a Chromecast first.")
+        if not s or s["device"] == dev_id:
+            self.cfg["device"] = dev_id
+            return False
+        pos = self.position()
+        sub = s.get("pending_sub") or s["sub"]
+        keep = {"sub_offset": s["sub_offset"], "sub_on": s["sub_on"], "sub_ratio": s.get("sub_ratio", 1.0),
+                "sync_points": s.get("sync_points", [])}
+        self._sync_out(s)
+        try:
+            self.cast().media_controller.stop()
+        except Exception as e:
+            log.warning("stopping the previous Chromecast: %s", e)
+        self.kill_proc()
+        log.info("moving playback to another Chromecast at %s", fmt_ts(pos))
+        self.play(dev_id, s["audio"], sub["id"] if sub else None, pos, keep=keep)
+        return True
+
+    def play(self, dev_id: str, audio, sub_id, start: float = 0.0, keep: dict | None = None):
         m = self.media
         if not m:
             raise RuntimeError("Choose a video first.")
@@ -2582,7 +2645,8 @@ class State:
                             "plan": plan, "pending_sub": pending, "pending_error": None,
                             "mode": plan["mode"], "start": 0.0, "sub_offset": 0.0, "sub_on": sub is not None,
                             "ip": ip, "gen": 0, "loaded_at": 0.0, "hits_at_load": 0, "hits": 0,
-                            "slots": {}, "fetched": set(), "active": None, "src": m.src, "dev_caps": dc}
+                            "slots": {}, "fetched": set(), "active": None, "src": m.src, "dev_caps": dc,
+                            **(keep or {})}
         self._load(start)
         if pending:
             threading.Thread(target=self._finish_pending, args=(self.session, m, pending), daemon=True).start()
@@ -2708,7 +2772,10 @@ class State:
             s["hls_resp"] = data if (ok and data) else {"type": "NO_ANSWER"}
         mm = re.search(r'CODECS="([^"]*)",RESOLUTION=(\S+?)(?:,|$)', prod.master(), re.M)
         if mm:
-            log.info("HLS: codecs %s, %s", mm.group(1), mm.group(2))
+            init = prod.init or b""
+            tags = [t for t in ("avcC", "hvcC", "colr", "pasp", "btrt", "mdcv", "clli", "dvcC", "dvvC", "dvwC",
+                                "mp4a", "ac-3", "ec-3") if t.encode() in init]
+            log.info("HLS: codecs %s, %s (init segment boxes: %s)", mm.group(1), mm.group(2), " ".join(tags))
         log.info("LOAD %s from %.1fs (mode %s + HLS, embedded subtitles read along)", url, pos, s["mode"])
         self.send({"type": "LOAD", "media": media, "autoplay": autoplay and not paused, "currentTime": 0,
                    "customData": {}}, callback=on_answer)
@@ -2747,9 +2814,14 @@ class State:
                     k = int(mm.group(1)) if mm else None
                 if k in s["hls_slots"]:
                     slots[t["trackId"]] = s["hls_slots"][k]
+            if slots and getattr(st, "player_state", "") not in ("PLAYING", "PAUSED") and time.time() < end - 25:
+                time.sleep(0.5)     # switch subtitles on only once the video really plays
+                continue
             if slots:
                 s["slots"] = slots
-                log.info("Chromecast reports %d subtitle tracks in the HLS stream", len(slots))
+                s["hls_subs_on_at"] = time.time()
+                log.info("Chromecast reports %d subtitle tracks in the HLS stream (player: %s)",
+                         len(slots), getattr(st, "player_state", "?"))
                 try:
                     self._apply_subs()
                 except Exception as e:
@@ -2797,6 +2869,8 @@ class State:
             code = ce[1].get("detailedErrorCode")
             if code:
                 reason += f" (error {code} {CAST_ERRORS.get(code, '')})".replace(" )", ")")
+        if s.get("hls_subs_on_at"):
+            reason += " %.1f s after SubCast switched the subtitles on" % (time.time() - s["hls_subs_on_at"])
         log.warning("Chromecast cannot play the HLS stream: %s (fetched: %s)", reason, prod.fetch_summary())
         m = s["media"]
         if s["plan"]["mode"] != "transcode" and not m.hls_h264 and ffmpeg_caps().get("encoder"):
@@ -3336,11 +3410,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.media_route(path)
             if path == "/api/ping":
                 return self.json({"app": APP, "version": VERSION, "ui_active": time.time() - ST.last_ui < 4})
-            if not self.authorized():
-                return self.reply(403, b"No access", "text/plain")
-            if path in ("/", "/index.html"):
+            if path in ("/", "/index.html"):   # static page without secrets; the key lives in the browser tab
                 ST.last_ui = time.time()
                 return self.reply(200, UI_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            if not self.authorized():
+                return self.reply(403, b"No access", "text/plain")
             if path == "/api/state":
                 ST.last_ui = time.time()
                 return self.json(api_state())
@@ -3436,8 +3510,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, data, "video/mp4")
         mm = re.fullmatch(r"sub(\d+)\.m3u8", f)
         if mm and int(mm.group(1)) in ST.session.get("hls_slots", {}):
+            first = not prod.fetched.get("subpl")
             prod.fetch("subpl")
-            return self.reply(200, prod.sub_playlist(int(mm.group(1))).encode(), m3u)
+            pl = prod.sub_playlist(int(mm.group(1)))
+            if first:
+                sub = ST.session.get("sub") or {}
+                log.info("HLS: subtitle playlist has %d pieces (read up to %.1f s); track: %s, language %s, codec %s",
+                         pl.count("#EXTINF"), prod.sub_covered(), sub.get("label") or sub.get("id"),
+                         sub.get("lang") or "-", sub.get("codec") or "-")
+            return self.reply(200, pl.encode(), m3u)
         mm = re.fullmatch(r"k(\d+)_(\d+)\.vtt", f)
         if mm:
             slot = ST.session.get("hls_slots", {}).get(int(mm.group(1)))
@@ -3598,6 +3679,8 @@ def api_post(path: str, b: dict):
     if path == "/api/stremio_logout":
         ST.stremio.logout()
         return None
+    if path == "/api/switch_device":
+        return {"moved": ST.switch_device(b.get("device", ""))}
     if path == "/api/play":
         ST.play(b.get("device"), b.get("audio"), b.get("sub") or None, float(b.get("start") or 0))
         return None
@@ -3854,6 +3937,7 @@ def main():
             open_ui(port)
         return
 
+    start_file_log()
     ST = State()
     server = None
     for port in range(BASE_PORT, BASE_PORT + 10):
@@ -3901,6 +3985,11 @@ main{max-width:560px;margin:0 auto;padding:16px}
 h1{font-size:20px;margin:4px 0 14px;display:flex;align-items:center;gap:8px}h1 small{color:var(--mut);font-weight:400;font-size:12px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
 .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 10px;font-weight:600}
+.card .head{cursor:pointer;user-select:none}
+.card h2.head::before,.card .head h2::before{content:"▾ ";display:inline-block;width:1.1em}
+.card.collapsed h2.head::before,.card.collapsed .head h2::before{content:"▸ "}
+.card.collapsed>:not(.head){display:none!important}
+.card.collapsed h2.head,.card.collapsed .head h2{margin-bottom:0}
 .row{display:flex;gap:8px;align-items:center}.row>*{min-width:0}.grow{flex:1}
 select,input[type=text]{width:100%;background:#0f1218;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit}
 button{background:#232833;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;cursor:pointer;white-space:nowrap}
@@ -3934,16 +4023,16 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 footer{color:var(--mut);font-size:12px;text-align:center;margin:8px 0 20px}
 footer a{color:var(--mut)}
 </style></head><body><main>
-<h1>📺 SubCast <small id="ver"></small></h1>
+<div class="row" style="align-items:center"><h1 class="grow">📺 SubCast <small id="ver"></small></h1><button id="quit" title="Quit SubCast" style="padding:6px 12px;font-size:13px">⏻ Quit</button></div>
 
-<div class="card">
- <h2>Chromecast</h2>
+<div class="card" id="cDev">
+ <h2 class="head">Chromecast</h2>
  <div class="row"><select id="dev" class="grow"></select><button id="rescan" title="Add a device by IP address">＋ IP</button></div>
  <div id="devmsg" class="muted" style="margin-top:6px"></div>
 </div>
 
 <div class="card hidden" id="player">
- <h2>Now casting</h2>
+ <h2 class="head">Now casting</h2>
  <div id="pTitle" style="font-weight:600;word-break:break-word"></div>
  <div id="pending" class="hidden" style="margin-top:8px"><div class="muted" id="pendingTxt"></div><div class="bar" style="cursor:default;margin:6px 0 0"><i id="pendingFill" style="background:var(--ok)"></i></div></div>
  <div class="bar" id="bar"><i id="barFill"></i></div>
@@ -3975,7 +4064,7 @@ footer a{color:var(--mut)}
 </div>
 
 <div class="card" id="pick">
- <h2>What do you want to watch?</h2>
+ <h2 class="head">What do you want to watch?</h2>
  <button class="primary big" id="pickBtn">📂 Choose a video</button>
  <div class="row" style="margin-top:10px">
   <input type="text" id="url" class="grow" placeholder="…or paste a file path or stream link">
@@ -3985,7 +4074,7 @@ footer a{color:var(--mut)}
 </div>
 
 <div class="card hidden" id="media">
- <div class="row"><h2 class="grow" style="margin:0" id="mediaHead">Ready to cast</h2><button id="other" style="padding:4px 10px;font-size:13px">Other video</button></div>
+ <div class="row head"><h2 class="grow" style="margin:0" id="mediaHead">Ready to cast</h2><button id="other" class="primary" style="padding:6px 12px;font-size:13px">📂 Other video</button></div>
  <div id="title" style="font-weight:600;font-size:16px;margin-top:8px;word-break:break-word"></div>
  <div id="badges"></div>
  <div id="plan" class="plan"></div>
@@ -4004,8 +4093,8 @@ footer a{color:var(--mut)}
  <div id="mediaErr" class="err"></div>
 </div>
 
-<div class="card">
- <h2>Settings</h2>
+<div class="card collapsed" id="settings" data-default="collapsed">
+ <h2 class="head">Settings</h2>
  <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="compat"><span>Compatibility mode <span class="muted">– always convert to H.264. Use this if you still get a black screen.</span></span></label>
  <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
   <b>Preferred subtitle languages</b> <span class="muted">– in order of preference, e.g. <i>en, fr</i> or <i>English, French</i>. Leave empty to use your computer's language.</span>
@@ -4027,7 +4116,6 @@ footer a{color:var(--mut)}
  </div>
  <div class="muted" style="margin-top:10px">📱 Control SubCast from your phone too (same Wi-Fi): scan the code or open <a id="remote" style="color:var(--acc);word-break:break-all" target="_blank"></a></div>
  <img id="qr" class="hidden" alt="QR code of the phone link">
- <div style="margin-top:12px"><button id="quit">⏻ Quit SubCast</button></div>
 </div>
 <footer>SubCast · local videos and streams with subtitles on your Chromecast</footer>
 </main>
@@ -4068,7 +4156,7 @@ let S={},M=null,busyCast=false,dragging=false,sticky=false,skipped=null,shownErr
 async function api(path,body){
  const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Key':K},body:body===undefined?undefined:JSON.stringify(body)});
  const j=await r.json().catch(()=>({error:'Invalid answer'}));
- if(!r.ok||j.error) throw new Error(j.error||('Error '+r.status));
+ if(!r.ok||j.error) throw new Error(r.status===403?'403 No access':(j.error||('Error '+r.status)));
  return j;
 }
 function toast(t,ms=3500){const e=$('toast');e.innerHTML=t;e.classList.remove('hidden');clearTimeout(e._t);if(ms)e._t=setTimeout(()=>e.classList.add('hidden'),ms)}
@@ -4076,7 +4164,7 @@ function fmt(t){t=Math.max(0,Math.floor(t||0));const h=Math.floor(t/3600),m=Math
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 
 async function refresh(){
- try{S=await api('/api/state')}catch(e){$('devmsg').textContent='SubCast no longer responds. Start the program again.';return}
+ try{S=await api('/api/state')}catch(e){$('devmsg').textContent=/403/.test(e.message)||!K?'No access: open SubCast from its own window, or scan the QR code again.':'SubCast no longer responds. Start the program again.';return}
  $('ver').textContent='v'+S.version;
  const sel=$('dev'),cur=sel.value||S.device;
  const opts=S.devices.map(d=>`<option value="${esc(d.id)}">${esc(d.name)}${d.model?' – '+esc(d.model):''}</option>`).join('');
@@ -4090,7 +4178,7 @@ async function refresh(){
  $('stUser').textContent=S.stremio.user||'';if(document.activeElement!==$('subLangs'))$('subLangs').value=(S.settings.sub_langs||[]).join(', ');if(document.activeElement!==$('stPush'))$('stPush').checked=!!S.settings.stremio_push;
  const rh=(S.recent||[]).length?'<label class="f">Recent</label>'+S.recent.map((r,i)=>`<div class="ri"><button class="go" data-i="${i}" title="${esc(r.src)}">${/^[a-z]+:\/\//i.test(r.src)?'🔗':'🎬'} ${esc(r.title)}</button><button class="rm" data-rm="${i}" title="Remove from the list">✕</button></div>`).join(''):'';
  if($('recent').innerHTML!==rh)$('recent').innerHTML=rh;
- if(LOCAL&&!$('qr').src){$('qr').src='/api/qr.svg';$('qr').classList.remove('hidden')}
+ if(LOCAL&&!$('qr').src){$('qr').src='/api/qr.svg?k='+encodeURIComponent(K);$('qr').classList.remove('hidden')}
  if(S.media_src&&S.media_src!==(M&&M.src)&&S.media_src!==skipped&&!S.opening){loadInfo()}
  const bt=S.busy||(S.opening&&!M?'Analysing the video…':'');
  if(bt){toast('<span class="spin"></span> '+esc(bt),0);sticky=true}else if(sticky){$('toast').classList.add('hidden');sticky=false}
@@ -4182,7 +4270,16 @@ async function liveApply(){
  try{toast('<span class="spin"></span> Applying…',0);await api('/api/live',{audio:num($('audio').value),sub:$('sub').value});toast('✅ Applied',1500);setTimeout(refresh,300)}
  catch(e){toast('❌ '+esc(e.message),6000)}
 }
-$('dev').onchange=loadInfo;
+$('dev').onchange=async()=>{
+ const p=S.playing;
+ if(p&&p.state&&p.state!=='IDLE'){
+  toast('<span class="spin"></span> Moving playback to '+esc($('dev').selectedOptions[0]?.textContent||'the other Chromecast')+'…',0);
+  try{await api('/api/switch_device',{device:$('dev').value});toast('✅ Playing on the other Chromecast',2500)}
+  catch(e){toast('❌ '+esc(e.message),6000)}
+  await refresh();
+ }
+ loadInfo();
+};
 $('audio').onchange=()=>{if(isLive())liveApply();else loadInfo()};
 $('sub').onchange=()=>{updSlow();if(isLive())liveApply();else loadInfo()};
 function updSlow(){const x=M&&M.subs.find(s=>s.id===$('sub').value);$('slowNote').classList.toggle('hidden',!(x&&x.slow));$('blockNote').classList.toggle('hidden',!(x&&x.live))}
@@ -4280,6 +4377,14 @@ $('stLogin').onclick=async()=>{
 $('stPass').onkeydown=e=>{if(e.key==='Enter')$('stLogin').click()};
 $('stLogout').onclick=async()=>{await api('/api/stremio_logout',{});await refresh();if(M)loadInfo()};
 $('subLangsSave').onclick=async()=>{try{await api('/api/settings',{sub_langs:$('subLangs').value});await refresh();toast('✅ Subtitle languages saved')}catch(e){toast('⚠️ '+esc(e.message||e))}};
+// collapsible cards: click a heading to fold a card; remembered per card (Settings starts folded)
+document.querySelectorAll('.card[id]').forEach(c=>{
+ const h=c.querySelector(':scope>.head');if(!h)return;
+ const saved=localStorage.getItem('fold-'+c.id);
+ if(saved!==null)c.classList.toggle('collapsed',saved==='1');
+ h.addEventListener('click',e=>{if(e.target.closest('button'))return;
+  const f=c.classList.toggle('collapsed');localStorage.setItem('fold-'+c.id,f?'1':'0')});
+});
 $('stPush').onchange=()=>api('/api/settings',{stremio_push:$('stPush').checked});
 $('compat').onchange=async()=>{await api('/api/settings',{compat:$('compat').checked});if(M)loadInfo()};
 $('rescan').onclick=async()=>{const ip=prompt('IP address of your Chromecast (see the Google Home app → device → ⚙ → Device information):');if(!ip)return;
