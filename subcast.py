@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import http.client
+import ipaddress
 import json
 import locale
 import logging
@@ -50,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP = "SubCast"
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 BASE_PORT = 8642
 IS_WIN = os.name == "nt"
 APP_DIR = Path(__file__).resolve().parent
@@ -2453,6 +2454,11 @@ class State:
         src = src.strip().strip('"')
         if not src:
             raise RuntimeError("No file or link given.")
+        if is_url(src):
+            if urllib.parse.urlsplit(src).scheme.lower() not in ("http", "https"):
+                raise RuntimeError("Only http:// and https:// links are supported.")
+        elif not Path(src).is_file():   # also stops ffmpeg pseudo-protocols such as "concat:"
+            raise RuntimeError("File not found.")
         if not FFPROBE or not FFMPEG:
             raise RuntimeError("ffmpeg/ffprobe not found. Run the installer again.")
         with self.lock:
@@ -3253,7 +3259,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---------------------------------------------------------------- util --
+    def is_media(self) -> bool:
+        return urllib.parse.urlparse(self.path).path.startswith("/m/")
+
     def cors(self):
+        # Only the media URLs (fetched by the Chromecast's web receiver) need CORS; the API never does.
+        if not self.is_media():
+            return
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Range, Accept-Encoding")
@@ -3264,6 +3276,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.cors()
@@ -3274,12 +3287,27 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, obj, code=200):
         self.reply(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
-    def authorized(self) -> bool:
-        if self.client_address[0] in ("127.0.0.1", "::1"):
+    def host_ok(self) -> bool:
+        """Block DNS rebinding: only accept requests addressed to an IP address or 'localhost',
+        never to a domain name that a web page could point at this computer."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host.startswith("["):
+            host = host[1:host.find("]")] if "]" in host else ""
+        elif host.count(":") == 1:
+            host = host.split(":")[0]
+        if host == "localhost":
             return True
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+
+    def authorized(self) -> bool:
+        """Every API call needs the secret key, also from this computer itself."""
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         key = self.headers.get("X-Key") or (q.get("k") or [""])[0]
-        return secrets.compare_digest(key, ST.cfg["token"])
+        return bool(key) and secrets.compare_digest(key, ST.cfg["token"])
 
     def body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
@@ -3289,6 +3317,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # -------------------------------------------------------------- routes --
     def do_OPTIONS(self):
+        if not self.host_ok() or not self.is_media():
+            return self.reply(403, b"", "text/plain")
         self.send_response(204)
         self.cors()
         self.send_header("Content-Length", "0")
@@ -3299,6 +3329,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if not self.host_ok():
+            return self.reply(403, b"Bad host", "text/plain")
         try:
             if path.startswith("/m/"):
                 return self.media_route(path)
@@ -3331,7 +3363,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
-        if not self.authorized():
+        if not self.host_ok() or not self.authorized():
             return self.reply(403, b"No access", "text/plain")
         ST.last_ui = time.time()
         try:
@@ -3597,26 +3629,63 @@ def api_post(path: str, b: dict):
     raise RuntimeError("unknown API")
 
 
+def user_dir(kind: str, fallback: str) -> Path:
+    """The user's own Videos/Downloads/Desktop folder, also when its name is translated (Linux: xdg-user-dir)."""
+    home = Path.home()
+    if not IS_WIN and shutil.which("xdg-user-dir"):
+        try:
+            out = subprocess.run(["xdg-user-dir", kind], capture_output=True, text=True, timeout=3).stdout.strip()
+            if out and Path(out) != home:
+                return Path(out)
+        except Exception:
+            pass
+    return home / fallback
+
+
+def browse_roots() -> list:
+    """Folders the built-in file browser may show: your home folder and removable/extra drives.
+    System folders stay out of reach; a path outside these can still be pasted into the text box."""
+    roots = [Path.home()]
+    if IS_WIN:
+        sysdrive = (os.environ.get("SystemDrive") or "C:").upper()
+        roots += [Path(f"{d}:\\") for d in string.ascii_uppercase
+                  if f"{d}:" != sysdrive and os.path.exists(f"{d}:\\")]
+    else:
+        roots += [Path(p) for p in ("/media", "/mnt", "/run/media") if os.path.isdir(p)]
+    return roots
+
+
+def browse_allowed(p: Path) -> bool:
+    try:
+        rp = p.resolve()
+    except OSError:
+        return False
+    for r in browse_roots():
+        try:
+            rp.relative_to(r.resolve())
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
 def browse(path: str, kind: str) -> dict:
     exts = SUB_EXT if kind == "sub" else VIDEO_EXT
     home = Path.home()
+    videos = user_dir("VIDEOS", "Videos")
     places = []
-    for name, p in (("Home", home), ("Videos", home / "Videos"), ("Downloads", home / "Downloads"),
-                    ("Desktop", home / "Desktop"), ("Videos", home / "Video's")):
+    for name, p in (("Home", home), ("Videos", videos), ("Downloads", user_dir("DOWNLOAD", "Downloads")),
+                    ("Desktop", user_dir("DESKTOP", "Desktop"))):
         if p.is_dir() and str(p) not in [x["path"] for x in places]:
             places.append({"name": name, "path": str(p)})
-    if IS_WIN:
-        for d in string.ascii_uppercase:
-            if os.path.exists(f"{d}:\\"):
-                places.append({"name": f"Drive {d}:", "path": f"{d}:\\"})
-    else:
-        for p in ("/media", "/mnt", "/run/media", "/"):
-            if os.path.isdir(p):
-                places.append({"name": p, "path": p})
+    for r in browse_roots()[1:]:
+        places.append({"name": f"Drive {str(r)[:2]}" if IS_WIN else str(r), "path": str(r)})
     if not path:
         start = ST.media.src if (ST.media and not ST.media.url) else ""
-        path = str(Path(start).parent) if start else str(home / "Videos" if (home / "Videos").is_dir() else home)
+        path = str(Path(start).parent) if start else str(videos if videos.is_dir() else home)
     p = Path(path)
+    if not browse_allowed(p):
+        p = home
     entries = []
     try:
         for e in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
@@ -3632,7 +3701,8 @@ def browse(path: str, kind: str) -> dict:
                 continue
     except OSError as e:
         return {"path": str(p), "parent": str(p.parent), "entries": [], "places": places, "error": str(e)}
-    return {"path": str(p), "parent": str(p.parent) if p.parent != p else None, "entries": entries, "places": places}
+    parent = str(p.parent) if p.parent != p and browse_allowed(p.parent) else None
+    return {"path": str(p), "parent": parent, "entries": entries, "places": places}
 
 
 # ----------------------------------------------------------- native picker --
@@ -3730,8 +3800,8 @@ def find_running():
 
 
 def open_ui(port: int):
-    url = f"http://127.0.0.1:{port}/"
     cfg = ST.cfg if ST else Config()
+    url = f"http://127.0.0.1:{port}/?k={cfg['token']}"
     if cfg["app_window"]:
         cands = []
         if IS_WIN:
@@ -3775,7 +3845,7 @@ def main():
             if not is_url(src):
                 src = str(Path(src).resolve())
             req = urllib.request.Request(f"http://127.0.0.1:{port}/api/open", data=json.dumps({"src": src}).encode(),
-                                         headers={"Content-Type": "application/json"})
+                                         headers={"Content-Type": "application/json", "X-Key": Config()["token"]})
             try:
                 urllib.request.urlopen(req, timeout=120).read()
             except Exception as e:
@@ -3990,7 +4060,8 @@ footer a{color:var(--mut)}
 <div class="toast hidden" id="toast"></div>
 
 <script>
-const K=new URLSearchParams(location.search).get('k')||'';
+const K=new URLSearchParams(location.search).get('k')||sessionStorage.getItem('k')||'';
+if(K){sessionStorage.setItem('k',K);if(location.search)history.replaceState(null,'',location.pathname)}  // keep the key out of the address bar and history
 const LOCAL=['127.0.0.1','localhost','[::1]'].includes(location.hostname);
 const $=id=>document.getElementById(id);
 let S={},M=null,busyCast=false,dragging=false,sticky=false,skipped=null,shownErr=null,shownPendErr=null,liveSyncDone=false,delayTimer=null,delayAcc=0,delayShown=0;

@@ -12,20 +12,21 @@ if [ "$1" = "--uninstall" ]; then
 fi
 
 echo "== SubCast installation =="
-if   command -v apt-get >/dev/null; then PM="sudo apt-get install -y"; PK_VENV="python3-venv"; PK_TK="python3-tk"
-elif command -v dnf     >/dev/null; then PM="sudo dnf install -y";     PK_VENV="python3";      PK_TK="python3-tkinter"
-elif command -v pacman  >/dev/null; then PM="sudo pacman -S --needed";  PK_VENV="python";       PK_TK="tk"
-elif command -v zypper  >/dev/null; then PM="sudo zypper install -y";   PK_VENV="python3";      PK_TK="python3-tk"
-else PM=""; fi
+if   command -v apt-get >/dev/null; then PM=(sudo apt-get install -y); PK_VENV="python3-venv"; PK_TK="python3-tk"
+elif command -v dnf     >/dev/null; then PM=(sudo dnf install -y);     PK_VENV="python3";      PK_TK="python3-tkinter"
+elif command -v pacman  >/dev/null; then PM=(sudo pacman -S --needed);  PK_VENV="python";       PK_TK="tk"
+elif command -v zypper  >/dev/null; then PM=(sudo zypper install -y);   PK_VENV="python3";      PK_TK="python3-tk"
+else PM=(); fi
 
-need=""
-command -v python3 >/dev/null || need="$need $PK_VENV"
-command -v ffmpeg  >/dev/null || need="$need ffmpeg"
-python3 -c "import venv, ensurepip" 2>/dev/null || need="$need $PK_VENV"
-python3 -c "import tkinter" 2>/dev/null || need="$need $PK_TK"   # optional: native file picker
-if [ -n "$need" ]; then
-  echo "Needed:$need"
-  if [ -n "$PM" ]; then echo "> $PM$need"; $PM $need || echo "(installing failed - do it by hand and start again)"; fi
+need=()
+add_need() { [ -n "$1" ] || return 0; local p; for p in "${need[@]}"; do [ "$p" = "$1" ] && return; done; need+=("$1"); }
+command -v python3 >/dev/null || add_need "$PK_VENV"
+command -v ffmpeg  >/dev/null || add_need ffmpeg
+python3 -c "import venv, ensurepip" 2>/dev/null || add_need "$PK_VENV"
+python3 -c "import tkinter" 2>/dev/null || add_need "$PK_TK"   # optional: native file picker
+if [ "${#need[@]}" -gt 0 ]; then
+  echo "Needed: ${need[*]}"
+  if [ "${#PM[@]}" -gt 0 ]; then echo "> ${PM[*]} ${need[*]}"; "${PM[@]}" "${need[@]}" || echo "(installing failed - do it by hand and start again)"; fi
 fi
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,9) else 1)' || { echo "Python 3.9 or newer is needed."; exit 1; }
 command -v ffmpeg >/dev/null || { echo "ffmpeg is still missing - install it and start again."; exit 1; }
