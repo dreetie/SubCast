@@ -240,11 +240,19 @@ def _detect_caps():
                 enc = hw
                 break
         filters = run([FFMPEG, "-hide_banner", "-filters"], 20).stdout.decode("utf-8", "replace")
-        _caps_cache.update(encoder=enc, zscale=" zscale " in filters, tonemap=" tonemap " in filters)
+        # HDR/Dolby Vision metadata that must not end up in a tone-mapped SDR H.264 stream
+        sd_help = run([FFMPEG, "-hide_banner", "-h", "filter=sidedata"], 20).stdout.decode("utf-8", "replace")
+        hdr_sd = [t for t in ("MASTERING_DISPLAY_METADATA", "CONTENT_LIGHT_LEVEL", "DYNAMIC_HDR_PLUS",
+                              "DYNAMIC_HDR_VIVID", "DOVI_RPU_BUFFER", "DOVI_METADATA", "AMBIENT_VIEWING_ENVIRONMENT")
+                  if re.search(rf"\b{t}\b", sd_help)]
+        ver = run([FFMPEG, "-hide_banner", "-version"], 20).stdout.decode("utf-8", "replace").split("\n")[0]
+        _caps_cache.update(encoder=enc, zscale=" zscale " in filters, tonemap=" tonemap " in filters,
+                           hdr_sidedata=hdr_sd, version=ver.replace("ffmpeg version ", "").split(" ")[0])
     except Exception as e:
         log.warning("ffmpeg caps: %s", e)
-        _caps_cache.update(encoder="libx264", zscale=False, tonemap=False)
-    log.info("ffmpeg: encoder=%s zscale=%s", _caps_cache["encoder"], _caps_cache["zscale"])
+        _caps_cache.update(encoder="libx264", zscale=False, tonemap=False, hdr_sidedata=[], version="?")
+    log.info("ffmpeg %s: encoder=%s zscale=%s", _caps_cache.get("version", "?"), _caps_cache["encoder"],
+             _caps_cache["zscale"])
 
 
 def encoder_args(enc: str) -> list:
@@ -266,10 +274,10 @@ def encoder_args(enc: str) -> list:
 
 
 def fit_1080p(w: int, h: int) -> tuple:
-    """Size after scaling to fit inside 1920x1080 with even sides (same rule as the ffmpeg scale filter)."""
+    """Size after scaling to fit inside 1920x1080, sides a multiple of 16 (same rule as the scale filter)."""
     if w * 9 > h * 16:
-        return 1920, max(2, round(h * 1920 / w / 2) * 2)
-    return max(2, round(w * 1080 / h / 2) * 2), 1080
+        return 1920, max(16, int(1920 * h / w / 16) * 16)
+    return max(16, int(1080 * w / h / 16) * 16), 1080
 
 
 def is_url(src: str) -> bool:
@@ -1623,10 +1631,16 @@ class Media:
             if h > 1080 or w > 1920:
                 # Fit inside 1920x1080 (also for wide formats such as 2.39:1 or IMAX 1.90:1):
                 # bigger than 1080p needs H.264 level 5, which Cast devices officially don't support.
-                chain.append("scale=w='if(gt(a,16/9),1920,-2)':h='if(gt(a,16/9),-2,1080)':flags=bicubic")
+                # Sides are multiples of 16 (whole macroblocks, no cropping in the stream) and square pixels.
+                chain.append("scale=w='if(gt(a,16/9),1920,trunc(1080*a/16)*16)':"
+                             "h='if(gt(a,16/9),trunc(1920/a/16)*16,1080)':flags=bicubic,setsar=1")
             if plan["hdr"] and caps["zscale"] and caps["tonemap"]:
                 chain.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
                              "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
+            if plan["hdr"]:
+                # the picture is SDR now: drop HDR10/HDR10+/Dolby Vision metadata so the H.264 stream
+                # (and its MP4 init segment) doesn't claim to be HDR
+                chain += [f"sidedata=mode=delete:type={t}" for t in caps.get("hdr_sidedata", [])]
             chain.append("format=yuv420p")
             cmd += ["-filter_complex", pre + src_label + ",".join(chain) + "[v]", "-map", "[v]"]
             cmd += encoder_args(caps["encoder"])
@@ -2734,7 +2748,10 @@ class State:
             s["hls_resp"] = data if (ok and data) else {"type": "NO_ANSWER"}
         mm = re.search(r'CODECS="([^"]*)",RESOLUTION=(\S+?)(?:,|$)', prod.master(), re.M)
         if mm:
-            log.info("HLS: codecs %s, %s", mm.group(1), mm.group(2))
+            init = prod.init or b""
+            tags = [t for t in ("avcC", "hvcC", "colr", "pasp", "btrt", "mdcv", "clli", "dvcC", "dvvC", "dvwC",
+                                "mp4a", "ac-3", "ec-3") if t.encode() in init]
+            log.info("HLS: codecs %s, %s (init segment boxes: %s)", mm.group(1), mm.group(2), " ".join(tags))
         log.info("LOAD %s from %.1fs (mode %s + HLS, embedded subtitles read along)", url, pos, s["mode"])
         self.send({"type": "LOAD", "media": media, "autoplay": autoplay and not paused, "currentTime": 0,
                    "customData": {}}, callback=on_answer)
