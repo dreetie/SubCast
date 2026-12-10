@@ -250,9 +250,13 @@ def _detect_caps():
 def encoder_args(enc: str) -> list:
     common = ["-g", "48", "-keyint_min", "24", "-maxrate", "15M", "-bufsize", "30M"]
     if enc == "h264_nvenc":
-        return ["-c:v", enc, "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-profile:v", "high"] + common
+        return ["-c:v", enc, "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-profile:v", "high",
+                "-forced-idr", "1"] + common
     if enc == "h264_qsv":
-        return ["-c:v", enc, "-preset", "faster", "-global_quality", "23", "-profile:v", "high"] + common
+        # forced_idr: forced keyframes must be real IDR frames, otherwise the MP4/HLS muxer can't cut
+        # there and one fragment (= one HLS segment) can grow to tens of seconds and many megabytes.
+        return ["-c:v", enc, "-preset", "faster", "-global_quality", "23", "-profile:v", "high",
+                "-forced_idr", "1"] + common
     if enc == "h264_amf":
         return ["-c:v", enc, "-quality", "speed", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23", "-profile:v", "high"] + common
     if enc == "h264_videotoolbox":
@@ -1890,6 +1894,10 @@ class HlsProducer:
             self.cond.notify_all()
         if n == 0:
             log.info("HLS: first segment ready (%.1f s)", end - start)
+        if end - start > HLS_SEG * 3 and not getattr(self, "warned_long", False):
+            self.warned_long = True
+            log.warning("HLS: segment %d is %.1f s long (%.1f MB): the encoder made too few keyframes. "
+                        "Some Chromecasts fail on such big segments.", n, end - start, p.stat().st_size / 1e6)
 
     def _poll_subs(self, final=False):
         """Read new lines from the subtitle files ffmpeg is writing."""
