@@ -83,6 +83,7 @@ def main():
               req("/api/state", key, headers={"Host": "evil.example:8642"})[0] == 403)
         check("localhost Host is accepted", req("/api/state", key, headers={"Host": "localhost:8642"})[0] == 200)
         check("POST without key is refused", req("/api/settings", method="POST", body={})[0] == 403)
+        check("Page itself loads without key (reload keeps working)", req("/")[0] == 200)
         code, _, page = req(f"/?k={key}")
         check("Page with ?k= works", code == 200)
         check("UI loads the QR image with the key", b"/api/qr.svg?k=" in page)

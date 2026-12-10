@@ -1975,11 +1975,12 @@ class HlsProducer:
         sub = self.s["sub"]
         if sub and sub.get("live"):
             lang = norm_lang(sub.get("lang")) or "en"
+            # No DEFAULT/AUTOSELECT: the Chromecast should start with video only. SubCast switches the
+            # subtitle track on (EDIT_TRACKS_INFO) once playback runs; loading text during the
+            # initial load made some streams fail with MEDIA_UNKNOWN.
             for name, k in self.s["hls_names"].items():
-                first = k == self.s["hls_first"]
                 lines.append(f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{name}",LANGUAGE="{lang}",'
-                             f'DEFAULT={"YES" if first else "NO"},AUTOSELECT={"YES" if first else "NO"},'
-                             f'URI="sub{k}.m3u8"')
+                             f'DEFAULT=NO,AUTOSELECT=NO,URI="sub{k}.m3u8"')
         bw = int(float(self.m.bitrate or 20e6) * 1.2)
         lines.append(f'#EXT-X-STREAM-INF:BANDWIDTH={bw},CODECS="{",".join(codecs)}",RESOLUTION={w}x{h}'
                      + (',SUBTITLES="subs"' if sub and sub.get("live") else ""))
@@ -2772,9 +2773,14 @@ class State:
                     k = int(mm.group(1)) if mm else None
                 if k in s["hls_slots"]:
                     slots[t["trackId"]] = s["hls_slots"][k]
+            if slots and getattr(st, "player_state", "") not in ("PLAYING", "PAUSED") and time.time() < end - 25:
+                time.sleep(0.5)     # switch subtitles on only once the video really plays
+                continue
             if slots:
                 s["slots"] = slots
-                log.info("Chromecast reports %d subtitle tracks in the HLS stream", len(slots))
+                s["hls_subs_on_at"] = time.time()
+                log.info("Chromecast reports %d subtitle tracks in the HLS stream (player: %s)",
+                         len(slots), getattr(st, "player_state", "?"))
                 try:
                     self._apply_subs()
                 except Exception as e:
@@ -2822,6 +2828,8 @@ class State:
             code = ce[1].get("detailedErrorCode")
             if code:
                 reason += f" (error {code} {CAST_ERRORS.get(code, '')})".replace(" )", ")")
+        if s.get("hls_subs_on_at"):
+            reason += " %.1f s after SubCast switched the subtitles on" % (time.time() - s["hls_subs_on_at"])
         log.warning("Chromecast cannot play the HLS stream: %s (fetched: %s)", reason, prod.fetch_summary())
         m = s["media"]
         if s["plan"]["mode"] != "transcode" and not m.hls_h264 and ffmpeg_caps().get("encoder"):
@@ -3361,11 +3369,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.media_route(path)
             if path == "/api/ping":
                 return self.json({"app": APP, "version": VERSION, "ui_active": time.time() - ST.last_ui < 4})
-            if not self.authorized():
-                return self.reply(403, b"No access", "text/plain")
-            if path in ("/", "/index.html"):
+            if path in ("/", "/index.html"):   # static page without secrets; the key lives in the browser tab
                 ST.last_ui = time.time()
                 return self.reply(200, UI_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            if not self.authorized():
+                return self.reply(403, b"No access", "text/plain")
             if path == "/api/state":
                 ST.last_ui = time.time()
                 return self.json(api_state())
@@ -3461,8 +3469,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, data, "video/mp4")
         mm = re.fullmatch(r"sub(\d+)\.m3u8", f)
         if mm and int(mm.group(1)) in ST.session.get("hls_slots", {}):
+            first = not prod.fetched.get("subpl")
             prod.fetch("subpl")
-            return self.reply(200, prod.sub_playlist(int(mm.group(1))).encode(), m3u)
+            pl = prod.sub_playlist(int(mm.group(1)))
+            if first:
+                sub = ST.session.get("sub") or {}
+                log.info("HLS: subtitle playlist has %d pieces (read up to %.1f s); track: %s, language %s, codec %s",
+                         pl.count("#EXTINF"), prod.sub_covered(), sub.get("label") or sub.get("id"),
+                         sub.get("lang") or "-", sub.get("codec") or "-")
+            return self.reply(200, pl.encode(), m3u)
         mm = re.fullmatch(r"k(\d+)_(\d+)\.vtt", f)
         if mm:
             slot = ST.session.get("hls_slots", {}).get(int(mm.group(1)))
@@ -3927,6 +3942,11 @@ main{max-width:560px;margin:0 auto;padding:16px}
 h1{font-size:20px;margin:4px 0 14px;display:flex;align-items:center;gap:8px}h1 small{color:var(--mut);font-weight:400;font-size:12px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
 .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 10px;font-weight:600}
+.card .head{cursor:pointer;user-select:none}
+.card h2.head::before,.card .head h2::before{content:"▾ ";display:inline-block;width:1.1em}
+.card.collapsed h2.head::before,.card.collapsed .head h2::before{content:"▸ "}
+.card.collapsed>:not(.head){display:none!important}
+.card.collapsed h2.head,.card.collapsed .head h2{margin-bottom:0}
 .row{display:flex;gap:8px;align-items:center}.row>*{min-width:0}.grow{flex:1}
 select,input[type=text]{width:100%;background:#0f1218;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit}
 button{background:#232833;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;cursor:pointer;white-space:nowrap}
@@ -3962,14 +3982,14 @@ footer a{color:var(--mut)}
 </style></head><body><main>
 <h1>📺 SubCast <small id="ver"></small></h1>
 
-<div class="card">
- <h2>Chromecast</h2>
+<div class="card" id="cDev">
+ <h2 class="head">Chromecast</h2>
  <div class="row"><select id="dev" class="grow"></select><button id="rescan" title="Add a device by IP address">＋ IP</button></div>
  <div id="devmsg" class="muted" style="margin-top:6px"></div>
 </div>
 
 <div class="card hidden" id="player">
- <h2>Now casting</h2>
+ <h2 class="head">Now casting</h2>
  <div id="pTitle" style="font-weight:600;word-break:break-word"></div>
  <div id="pending" class="hidden" style="margin-top:8px"><div class="muted" id="pendingTxt"></div><div class="bar" style="cursor:default;margin:6px 0 0"><i id="pendingFill" style="background:var(--ok)"></i></div></div>
  <div class="bar" id="bar"><i id="barFill"></i></div>
@@ -4001,7 +4021,7 @@ footer a{color:var(--mut)}
 </div>
 
 <div class="card" id="pick">
- <h2>What do you want to watch?</h2>
+ <h2 class="head">What do you want to watch?</h2>
  <button class="primary big" id="pickBtn">📂 Choose a video</button>
  <div class="row" style="margin-top:10px">
   <input type="text" id="url" class="grow" placeholder="…or paste a file path or stream link">
@@ -4011,7 +4031,7 @@ footer a{color:var(--mut)}
 </div>
 
 <div class="card hidden" id="media">
- <div class="row"><h2 class="grow" style="margin:0" id="mediaHead">Ready to cast</h2><button id="other" style="padding:4px 10px;font-size:13px">Other video</button></div>
+ <div class="row head"><h2 class="grow" style="margin:0" id="mediaHead">Ready to cast</h2><button id="other" style="padding:4px 10px;font-size:13px">Other video</button></div>
  <div id="title" style="font-weight:600;font-size:16px;margin-top:8px;word-break:break-word"></div>
  <div id="badges"></div>
  <div id="plan" class="plan"></div>
@@ -4030,8 +4050,8 @@ footer a{color:var(--mut)}
  <div id="mediaErr" class="err"></div>
 </div>
 
-<div class="card">
- <h2>Settings</h2>
+<div class="card collapsed" id="settings" data-default="collapsed">
+ <h2 class="head">Settings</h2>
  <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="compat"><span>Compatibility mode <span class="muted">– always convert to H.264. Use this if you still get a black screen.</span></span></label>
  <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
   <b>Preferred subtitle languages</b> <span class="muted">– in order of preference, e.g. <i>en, fr</i> or <i>English, French</i>. Leave empty to use your computer's language.</span>
@@ -4094,7 +4114,7 @@ let S={},M=null,busyCast=false,dragging=false,sticky=false,skipped=null,shownErr
 async function api(path,body){
  const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Key':K},body:body===undefined?undefined:JSON.stringify(body)});
  const j=await r.json().catch(()=>({error:'Invalid answer'}));
- if(!r.ok||j.error) throw new Error(j.error||('Error '+r.status));
+ if(!r.ok||j.error) throw new Error(r.status===403?'403 No access':(j.error||('Error '+r.status)));
  return j;
 }
 function toast(t,ms=3500){const e=$('toast');e.innerHTML=t;e.classList.remove('hidden');clearTimeout(e._t);if(ms)e._t=setTimeout(()=>e.classList.add('hidden'),ms)}
@@ -4102,7 +4122,7 @@ function fmt(t){t=Math.max(0,Math.floor(t||0));const h=Math.floor(t/3600),m=Math
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 
 async function refresh(){
- try{S=await api('/api/state')}catch(e){$('devmsg').textContent='SubCast no longer responds. Start the program again.';return}
+ try{S=await api('/api/state')}catch(e){$('devmsg').textContent=/403/.test(e.message)||!K?'No access: open SubCast from its own window, or scan the QR code again.':'SubCast no longer responds. Start the program again.';return}
  $('ver').textContent='v'+S.version;
  const sel=$('dev'),cur=sel.value||S.device;
  const opts=S.devices.map(d=>`<option value="${esc(d.id)}">${esc(d.name)}${d.model?' – '+esc(d.model):''}</option>`).join('');
@@ -4306,6 +4326,14 @@ $('stLogin').onclick=async()=>{
 $('stPass').onkeydown=e=>{if(e.key==='Enter')$('stLogin').click()};
 $('stLogout').onclick=async()=>{await api('/api/stremio_logout',{});await refresh();if(M)loadInfo()};
 $('subLangsSave').onclick=async()=>{try{await api('/api/settings',{sub_langs:$('subLangs').value});await refresh();toast('✅ Subtitle languages saved')}catch(e){toast('⚠️ '+esc(e.message||e))}};
+// collapsible cards: click a heading to fold a card; remembered per card (Settings starts folded)
+document.querySelectorAll('.card[id]').forEach(c=>{
+ const h=c.querySelector(':scope>.head');if(!h)return;
+ const saved=localStorage.getItem('fold-'+c.id);
+ if(saved!==null)c.classList.toggle('collapsed',saved==='1');
+ h.addEventListener('click',e=>{if(e.target.closest('button'))return;
+  const f=c.classList.toggle('collapsed');localStorage.setItem('fold-'+c.id,f?'1':'0')});
+});
 $('stPush').onchange=()=>api('/api/settings',{stremio_push:$('stPush').checked});
 $('compat').onchange=async()=>{await api('/api/settings',{compat:$('compat').checked});if(M)loadInfo()};
 $('rescan').onclick=async()=>{const ip=prompt('IP address of your Chromecast (see the Google Home app → device → ⚙ → Device information):');if(!ip)return;

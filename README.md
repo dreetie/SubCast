@@ -116,7 +116,7 @@ SubCast shifts all subtitles so that line appears now. If the subtitles slowly d
 For fine-tuning there are buttons for −2 s, −0.5 s, −0.1 s, +0.1 s, +0.5 s and +2 s. *+* shows the subtitles later, *−* earlier.
 
 ### Phone remote 📱
-At the bottom of the window there is a QR code and a link to control SubCast from a phone on the same Wi-Fi. The QR code is made by SubCast itself; no online service is used.
+Under **Settings** (click the heading to unfold it) there is a QR code and a link to control SubCast from a phone on the same Wi-Fi. The QR code is made by SubCast itself; no online service is used.
 
 ⚠️ **Use the phone remote only on a network you trust**, such as your home Wi-Fi. The link contains SubCast's secret key and works over plain HTTP, so anyone who can see your network traffic or gets hold of the link can control SubCast and browse your video folders. Don't share the link or a screenshot of the QR code. To make a new key, quit SubCast, remove the `token` line from `config.json` and start it again.
 
