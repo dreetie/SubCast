@@ -11,3 +11,4 @@
 .gitignore     export-ignore
 CLAUDE.md      export-ignore
 make-release.sh export-ignore
+tests/        export-ignore

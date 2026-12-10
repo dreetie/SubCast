@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP = "SubCast"
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 BASE_PORT = 8642
 IS_WIN = os.name == "nt"
 APP_DIR = Path(__file__).resolve().parent
@@ -92,9 +92,17 @@ class _Redact(logging.Filter):
 
 
 log.addFilter(_Redact())
-_fh = logging.FileHandler(CFG_DIR / "subcast.log", mode="w", encoding="utf-8")
-_fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-log.addHandler(_fh)
+LOG_FILE = CFG_DIR / "subcast.log"
+
+
+def start_file_log():
+    """Only the running SubCast server writes the log file. Helper processes (a second start that
+    passes a video on, the native file picker) must not open it: truncating a file that another
+    process is still writing to fills it with NUL bytes."""
+    fh = logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(fh)
+
 if sys.stderr is not None:  # pythonw.exe has no console
     _sh = logging.StreamHandler()
     _sh.setFormatter(logging.Formatter("%(message)s"))
@@ -251,6 +259,13 @@ def encoder_args(enc: str) -> list:
         return ["-c:v", enc, "-q:v", "60", "-profile:v", "high"] + common
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-profile:v", "high",
             "-level", "4.1", "-tune", "film"] + common
+
+
+def fit_1080p(w: int, h: int) -> tuple:
+    """Size after scaling to fit inside 1920x1080 with even sides (same rule as the ffmpeg scale filter)."""
+    if w * 9 > h * 16:
+        return 1920, max(2, round(h * 1920 / w / 2) * 2)
+    return max(2, round(w * 1080 / h / 2) * 2), 1080
 
 
 def is_url(src: str) -> bool:
@@ -1594,15 +1609,17 @@ class Media:
                 cmd += ["-tag:v", "hvc1"]
         else:
             caps = ffmpeg_caps()
-            h = int(v.get("height") or 0)
+            w, h = int(v.get("width") or 0), int(v.get("height") or 0)
             src_label = f"[0:{v['index']}]"
             chain = []
             pre = ""
             if plan["burn"] and sub:
                 pre = f"{src_label}[0:{sub['index']}]overlay=eof_action=pass[ov];"
                 src_label = "[ov]"
-            if h > 1080:
-                chain.append("scale=-2:1080:flags=bicubic")
+            if h > 1080 or w > 1920:
+                # Fit inside 1920x1080 (also for wide formats such as 2.39:1 or IMAX 1.90:1):
+                # bigger than 1080p needs H.264 level 5, which Cast devices officially don't support.
+                chain.append("scale=w='if(gt(a,16/9),1920,-2)':h='if(gt(a,16/9),-2,1080)':flags=bicubic")
             if plan["hdr"] and caps["zscale"] and caps["tonemap"]:
                 chain.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
                              "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
@@ -1944,8 +1961,8 @@ class HlsProducer:
         codecs = [v.get("codec", "avc1.640028")] + [t["codec"] for t in self.tracks.values() if t["kind"] == "soun"]
         vs = self.m.video
         w, h = int(vs.get("width") or 1920), int(vs.get("height") or 1080)
-        if self.s["plan"]["mode"] == "transcode" and h > 1080:
-            w, h = round(w * 1080 / h / 2) * 2, 1080
+        if self.s["plan"]["mode"] == "transcode" and (h > 1080 or w > 1920):
+            w, h = fit_1080p(w, h)
         lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
         sub = self.s["sub"]
         if sub and sub.get("live"):
@@ -3854,6 +3871,7 @@ def main():
             open_ui(port)
         return
 
+    start_file_log()
     ST = State()
     server = None
     for port in range(BASE_PORT, BASE_PORT + 10):
@@ -4090,7 +4108,7 @@ async function refresh(){
  $('stUser').textContent=S.stremio.user||'';if(document.activeElement!==$('subLangs'))$('subLangs').value=(S.settings.sub_langs||[]).join(', ');if(document.activeElement!==$('stPush'))$('stPush').checked=!!S.settings.stremio_push;
  const rh=(S.recent||[]).length?'<label class="f">Recent</label>'+S.recent.map((r,i)=>`<div class="ri"><button class="go" data-i="${i}" title="${esc(r.src)}">${/^[a-z]+:\/\//i.test(r.src)?'🔗':'🎬'} ${esc(r.title)}</button><button class="rm" data-rm="${i}" title="Remove from the list">✕</button></div>`).join(''):'';
  if($('recent').innerHTML!==rh)$('recent').innerHTML=rh;
- if(LOCAL&&!$('qr').src){$('qr').src='/api/qr.svg';$('qr').classList.remove('hidden')}
+ if(LOCAL&&!$('qr').src){$('qr').src='/api/qr.svg?k='+encodeURIComponent(K);$('qr').classList.remove('hidden')}
  if(S.media_src&&S.media_src!==(M&&M.src)&&S.media_src!==skipped&&!S.opening){loadInfo()}
  const bt=S.busy||(S.opening&&!M?'Analysing the video…':'');
  if(bt){toast('<span class="spin"></span> '+esc(bt),0);sticky=true}else if(sticky){$('toast').classList.add('hidden');sticky=false}
