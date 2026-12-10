@@ -174,7 +174,7 @@ SubCast runs on your own computer. It contacts these online services only when y
 
 SubCast also looks up which network address your computer uses by opening a UDP socket toward `8.8.8.8`; no data is sent.
 
-**Security.** SubCast listens on your local network (ports 8642–8651) so the Chromecast and your phone can reach it. Every control request needs a secret key, the built-in file browser stays inside your home folder and extra drives, and traffic is plain HTTP, as the Chromecast requires. Only use SubCast on networks you trust. Details and how to report a problem: [SECURITY.md](SECURITY.md).
+**Security.** SubCast listens on your local network (ports 8642–8651) so the Chromecast and your phone can reach it. Every control request needs a secret key, the built-in file browser stays inside your home folder and extra drives, and traffic is plain HTTP, as the Chromecast requires. Only use SubCast on networks you trust.
 
 ## Technical notes
 - One Python file, `subcast.py`. The only Python package is `pychromecast`. ffmpeg and ffprobe are found on your `PATH`, or in an `ffmpeg/` folder next to `subcast.py`.
